@@ -29,7 +29,9 @@ sha1 = "0.10.6"
 ureq = { version = "2.12.1", default-features = false }
 
 [dev-dependencies]
-reqwest = { version = "0.12.15", features = ["blocking", "json"] }
+# Test/example-only HTTP client; the XboxUnity example only uses plain HTTP, so
+# skip default TLS (native-tls/openssl) and keep this independent of system OpenSSL.
+reqwest = { version = "0.12.15", default-features = false, features = ["blocking", "json"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde-aux = "4.6.0"
 serde_json = "1.0.140"
