@@ -297,3 +297,70 @@ fn locate_game_source(root: &Path) -> anyhow::Result<PathBuf> {
     Ok(isos.into_iter().next().or_else(|| xex_dirs.into_iter().next()).unwrap())
 }
 
+/// Uploads a freshly converted package, returning the outcome of the whole
+/// conversion-and-upload step.
+fn upload_if_enabled(
+    sender: &ComponentSender<AppModel>,
+    job: &Job,
+    dest_dir: &Path,
+    cancel: &CancelToken,
+    settings: Option<&FtpSettings>,
+) -> FileOutcome {
+    let Some(settings) = settings else {
+        return FileOutcome::Done { uploaded: false };
+    };
+
+    if !settings.enabled || !settings.is_configured() {
+        return FileOutcome::Done { uploaded: false };
+    }
+    if cancel.is_cancelled() {
+        return FileOutcome::Cancelled;
+    }
+
+    let Some(info) = job.info.as_ref() else {
+        return FileOutcome::Failed("Cannot upload: game metadata is unavailable".into());
+    };
+
+    sender.input(AppMsg::UploadStarted(job.path.clone()));
+    let package_dir = info.package_dir_path(dest_dir);
+    let relative = info.package_relative_path();
+
+    let mut last_marker = u64::MAX;
+    let mut last_sent = std::time::Instant::now();
+    let mut last_notice: Option<String> = None;
+    let progress_sender = sender.clone();
+    let progress_path = job.path.clone();
+
+    let result = ftp::upload_package(settings, &package_dir, &relative, cancel, |progress| {
+        let marker =
+            (progress.fraction() * 1000.0).round() as u64 + progress.files_done as u64 * 100_000;
+        let stale = last_sent.elapsed() >= std::time::Duration::from_millis(500);
+        let notice_changed = progress.notice != last_notice;
+        if marker != last_marker || stale || notice_changed {
+            last_marker = marker;
+            last_notice.clone_from(&progress.notice);
+            last_sent = std::time::Instant::now();
+            progress_sender.input(AppMsg::UploadProgress(progress_path.clone(), progress));
+        }
+    });
+
+    match result {
+        Ok(()) => FileOutcome::Done { uploaded: true },
+        Err(error) if cancel.is_cancelled() || error.is::<iso2god_next::Cancelled>() => {
+            FileOutcome::Cancelled
+        }
+        Err(error) => {
+            eprintln!(
+                "iso2god-next-gui: upload {} -> {}: {error:#}",
+                package_dir.display(),
+                relative.display()
+            );
+            FileOutcome::Failed(format!("Converted, but the upload failed: {error:#}"))
+        }
+    }
+}
+
+/// One line, with the context chain but without the `anyhow` backtrace noise.
+fn describe(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+}
