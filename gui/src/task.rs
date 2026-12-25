@@ -275,7 +275,7 @@ fn locate_game_source(root: &Path) -> anyhow::Result<PathBuf> {
             if kind.is_dir() {
                 pending.push(path);
             } else if kind.is_file() {
-                if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("iso")) {
+                if path.extension().is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("iso")) {
                     isos.push(path.clone());
                 }
                 if item.file_name().to_string_lossy().eq_ignore_ascii_case("default.xex") {
