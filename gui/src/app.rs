@@ -110,8 +110,8 @@ impl SimpleComponent for AppModel {
                 set_child = &adw::ToolbarView {
                     add_top_bar = &adw::HeaderBar {
                         pack_start = &gtk::Button {
-                            set_label: "Add ISOs",
-                            set_tooltip_text: Some("Add ISO images (Ctrl+O)"),
+                            set_label: "Add ISO / ZIP",
+                            set_tooltip_text: Some("Add ISO images or one-game ZIP archives (Ctrl+O)"),
                             set_action_name: Some("app.add"),
                         },
                         pack_start = &gtk::Button {
@@ -138,7 +138,7 @@ impl SimpleComponent for AppModel {
                                     set_margin_all: 6,
 
                                     gtk::Button {
-                                        set_label: "Add ISO images",
+                                        set_label: "Add ISO / ZIP games",
                                         set_action_name: Some("app.add"),
                                         set_halign: gtk::Align::Start,
                                         add_css_class: "flat",
@@ -178,7 +178,7 @@ impl SimpleComponent for AppModel {
                             set_icon_name: Some("media-optical-symbolic"),
                             set_title: "No games added",
                             set_description: Some(
-                                "Add Xbox 360 or original Xbox ISO images, or folders that contain a game's files with its default.xex, choose an output folder, then convert them to Games on Demand format."
+                                "Add Xbox 360 or original Xbox ISO images, one-game ZIP archives, or folders that contain a game's files with its default.xex. Choose an output folder, then convert them to Games on Demand format."
                             ),
 
                             #[wrap(Some)]
@@ -336,7 +336,7 @@ impl SimpleComponent for AppModel {
                 entries.push(IsoEntry::new(path));
             }
         }
-        let pending: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
+        let pending: Vec<PathBuf> = entries.iter().filter(|entry| !entry.archive).map(|entry| entry.path.clone()).collect();
 
         let mut model = AppModel {
             entries,
@@ -503,6 +503,7 @@ impl SimpleComponent for AppModel {
                     .map(|entry| entry.path.clone())
                     .collect();
 
+                let had_paths = !paths.is_empty();
                 let mut added = Vec::new();
                 for path in paths {
                     let path = std::fs::canonicalize(&path).unwrap_or(path);
@@ -515,12 +516,15 @@ impl SimpleComponent for AppModel {
                         self.entries.remove(index);
                     }
 
-                    self.entries.push(IsoEntry::new(path.clone()));
-                    added.push(path);
+                    let entry = IsoEntry::new(path.clone());
+                    if !entry.archive { added.push(path.clone()); }
+                    self.entries.push(entry);
                 }
 
-                if !added.is_empty() {
+                if had_paths {
                     self.reset_run_summary();
+                }
+                if !added.is_empty() {
                     task::inspect(sender.clone(), added);
                 }
             }
@@ -664,9 +668,10 @@ impl SimpleComponent for AppModel {
                     .entries
                     .iter()
                     .filter_map(|entry| {
-                        entry.info.as_ref().map(|info| Job {
+                        (entry.archive || entry.info.is_some()).then(|| Job {
                             path: entry.path.clone(),
-                            info: info.clone(),
+                            info: entry.info.clone(),
+                            archive: entry.archive,
                             icon: entry.icon().map(<[u8]>::to_vec),
                         })
                     })
@@ -693,7 +698,7 @@ impl SimpleComponent for AppModel {
                 self.cancel = CancelToken::new();
 
                 for entry in &mut self.entries {
-                    if entry.info.is_some() {
+                    if entry.info.is_some() || entry.archive {
                         entry.state = EntryState::Queued;
                     }
                 }
@@ -856,7 +861,7 @@ impl AppModel {
     fn convertible_count(&self) -> usize {
         self.entries
             .iter()
-            .filter(|entry| entry.info.is_some())
+            .filter(|entry| entry.info.is_some() || entry.archive)
             .count()
     }
 
@@ -868,7 +873,7 @@ impl AppModel {
                 .iter()
                 .any(|entry| matches!(entry.state, EntryState::Inspecting))
             && self.entries.iter().all(|entry| entry.icons_loading == 0)
-            && self.entries.iter().any(|entry| entry.info.is_some())
+            && self.entries.iter().any(|entry| entry.info.is_some() || entry.archive)
     }
 
     fn reset_run_summary(&mut self) {
@@ -1050,6 +1055,9 @@ impl AppModel {
         iso_filter.set_name(Some("Xbox ISO images"));
         iso_filter.add_suffix("iso");
         iso_filter.add_suffix("ISO");
+        iso_filter.add_suffix("zip");
+        iso_filter.add_suffix("ZIP");
+        iso_filter.set_name(Some("Xbox ISO images and ZIP archives"));
 
         let all_filter = gtk::FileFilter::new();
         all_filter.set_name(Some("All files"));
@@ -1060,7 +1068,7 @@ impl AppModel {
         filters.append(&all_filter);
 
         let mut builder = gtk::FileDialog::builder()
-            .title("Add ISO images")
+            .title("Add ISO or ZIP games")
             .accept_label("Add")
             .modal(true)
             .filters(&filters)

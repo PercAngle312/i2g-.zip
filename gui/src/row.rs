@@ -204,6 +204,7 @@ fn subtitle(entry: &IsoEntry) -> String {
         EntryState::Done { uploaded: false } => "Converted".to_owned(),
         EntryState::Cancelled => "Cancelled".to_owned(),
         EntryState::Failed(message) => format!("Failed: {message}"),
+        EntryState::Ready if entry.archive => "ZIP archive · extracted one at a time when converting".to_owned(),
         EntryState::Ready => match &entry.info {
             Some(info) => format!(
                 "{}{} · {} · Title ID {}",

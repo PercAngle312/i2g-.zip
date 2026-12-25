@@ -29,6 +29,7 @@ pub enum EntryState {
 pub struct IsoEntry {
     pub path: PathBuf,
     pub info: Option<IsoInfo>,
+    pub archive: bool,
     pub state: EntryState,
     /// The game's own icon, or failing that the one from Xbox Live.
     pub game_icon: Option<Vec<u8>>,
@@ -42,10 +43,12 @@ pub struct IsoEntry {
 
 impl IsoEntry {
     pub fn new(path: PathBuf) -> Self {
+        let archive = path.extension().is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("zip"));
         IsoEntry {
             path,
             info: None,
-            state: EntryState::Inspecting,
+            archive,
+            state: if archive { EntryState::Ready } else { EntryState::Inspecting },
             game_icon: None,
             custom_icon: None,
             icons_loading: 0,
@@ -80,6 +83,7 @@ impl IsoEntry {
     }
 
     pub fn is_folder(&self) -> bool {
+        if self.archive { return false; }
         match &self.info {
             Some(info) => info.kind == SourceKind::Folder,
             None => self.path.is_dir(),
