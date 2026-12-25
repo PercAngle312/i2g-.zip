@@ -162,6 +162,10 @@ pub fn convert_all(
                 }
             });
 
+            // Release extracted files as soon as conversion finishes; an FTP
+            // upload reads the completed GOD package, not the extracted source.
+            drop(temp);
+
             let mut outcome = match result {
                 Ok(()) => {
                     let upload_job = Job {
@@ -194,7 +198,6 @@ pub fn convert_all(
 
             let cancelled = matches!(outcome, FileOutcome::Cancelled);
             sender.input(AppMsg::FileDone(job.path, outcome));
-            drop(temp);
 
             if cancelled {
                 break;
