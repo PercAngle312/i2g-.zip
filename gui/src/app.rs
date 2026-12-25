@@ -520,8 +520,10 @@ impl SimpleComponent for AppModel {
                     self.entries.push(entry);
                 }
 
-                if !added.is_empty() {
+                if !paths.is_empty() {
                     self.reset_run_summary();
+                }
+                if !added.is_empty() {
                     task::inspect(sender.clone(), added);
                 }
             }
