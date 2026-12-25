@@ -223,9 +223,15 @@ fn extract_game_archive(archive_path: &Path) -> anyhow::Result<tempfile::TempDir
 
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).context("could not read ZIP entry")?;
-        let Some(relative) = entry.enclosed_name().map(Path::to_owned) else {
+        let raw_name = entry.name();
+        let relative = Path::new(raw_name);
+        if relative.as_os_str().is_empty()
+            || relative.is_absolute()
+            || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
             bail!("ZIP contains an unsafe path; extraction was stopped");
-        };
+        }
+        let relative = relative.to_owned();
         if entry.unix_mode().is_some_and(|mode| mode & 0o170000 == 0o120000) {
             bail!("ZIP contains a symbolic link; extraction was stopped");
         }
