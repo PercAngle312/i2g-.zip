@@ -503,6 +503,7 @@ impl SimpleComponent for AppModel {
                     .map(|entry| entry.path.clone())
                     .collect();
 
+                let had_paths = !paths.is_empty();
                 let mut added = Vec::new();
                 for path in paths {
                     let path = std::fs::canonicalize(&path).unwrap_or(path);
@@ -520,7 +521,7 @@ impl SimpleComponent for AppModel {
                     self.entries.push(entry);
                 }
 
-                if !paths.is_empty() {
+                if had_paths {
                     self.reset_run_summary();
                 }
                 if !added.is_empty() {
