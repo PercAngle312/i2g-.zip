@@ -178,7 +178,7 @@ impl SimpleComponent for AppModel {
                             set_icon_name: Some("media-optical-symbolic"),
                             set_title: "No games added",
                             set_description: Some(
-                                "Add Xbox 360 or original Xbox ISO images, or folders that contain a game's files with its default.xex, choose an output folder, then convert them to Games on Demand format."
+                                "Add Xbox 360 or original Xbox ISO images, one-game ZIP archives, or folders that contain a game's files with its default.xex. Choose an output folder, then convert them to Games on Demand format."
                             ),
 
                             #[wrap(Some)]
