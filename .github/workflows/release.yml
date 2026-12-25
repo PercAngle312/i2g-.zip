@@ -5,6 +5,7 @@ on:
     tags:
       - v*
     branches:
+      - master
       - ci-*
       - feature/zip-game-import
 
