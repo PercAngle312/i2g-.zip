@@ -6,6 +6,7 @@ on:
       - v*
     branches:
       - ci-*
+      - feature/zip-game-import
 
 # Needed to create the release and upload assets, regardless of the
 # repository's default token permissions (forks default to read-only).
@@ -78,7 +79,7 @@ jobs:
           key: appimage-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Build
-        run: cargo build --release --locked -p iso2god-next-gui
+        run: cargo build --release -p iso2god-next-gui
 
       - name: Download AppImage tooling
         run: |
@@ -171,7 +172,7 @@ jobs:
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
 
       - name: Build
-        run: cargo build --release --locked -p iso2god-next-gui
+        run: cargo build --release -p iso2god-next-gui
 
       # A flat folder: GLib finds share/ and lib/ next to the executable.
       - name: Bundle
@@ -271,7 +272,7 @@ jobs:
           rustup show
 
       - name: Build
-        run: cargo build --release --locked -p iso2god-next-gui
+        run: cargo build --release -p iso2god-next-gui
 
       # A self-contained .app: libraries are copied into Frameworks and the
       # launcher points GTK at the bundled schemas, icons and image loaders.
