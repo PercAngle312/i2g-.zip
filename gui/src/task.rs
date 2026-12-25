@@ -188,7 +188,7 @@ pub fn convert_all(
 
             // The original archive is removed only after conversion AND any
             // configured upload have succeeded. Failed/cancelled jobs preserve it.
-            if matches!(outcome, FileOutcome::Done { .. }) && job.archive {
+            if matches!(&outcome, FileOutcome::Done { .. }) && job.archive {
                 if let Err(error) = fs::remove_file(&job.path) {
                     outcome = FileOutcome::Failed(format!(
                         "Converted, but could not delete the source ZIP: {error}"
@@ -196,7 +196,7 @@ pub fn convert_all(
                 }
             }
 
-            let cancelled = matches!(outcome, FileOutcome::Cancelled);
+            let cancelled = matches!(&outcome, FileOutcome::Cancelled);
             sender.input(AppMsg::FileDone(job.path, outcome));
 
             if cancelled {
