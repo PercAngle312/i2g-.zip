@@ -43,7 +43,7 @@ pub struct IsoEntry {
 
 impl IsoEntry {
     pub fn new(path: PathBuf) -> Self {
-        let archive = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+        let archive = path.extension().is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("zip"));
         IsoEntry {
             path,
             info: None,
