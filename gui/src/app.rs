@@ -643,7 +643,7 @@ impl SimpleComponent for AppModel {
                     if let Some(info) = entry.info.as_ref() {
                         if is_complete_god_package(info, &path) {
                             entry.state = EntryState::AlreadyConverted;
-                        } else if matches!(entry.state, EntryState::AlreadyConverted) {
+                        } else if matches!(entry.state, EntryState::AlreadyConverted | EntryState::Done { .. }) {
                             entry.state = EntryState::Ready;
                         }
                     }
