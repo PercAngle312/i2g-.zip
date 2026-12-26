@@ -202,6 +202,7 @@ fn subtitle(entry: &IsoEntry) -> String {
         }
         EntryState::Done { uploaded: true } => "Converted · uploaded to the Xbox".to_owned(),
         EntryState::Done { uploaded: false } => "Converted".to_owned(),
+        EntryState::AlreadyConverted => "Already converted · skipped".to_owned(),
         EntryState::Cancelled => "Cancelled".to_owned(),
         EntryState::Failed(message) => format!("Failed: {message}"),
         EntryState::Ready if entry.archive => "ZIP archive · extracted one at a time when converting".to_owned(),
@@ -224,7 +225,7 @@ fn subtitle(entry: &IsoEntry) -> String {
 
 fn icon_classes(state: &EntryState) -> &'static [&'static str] {
     match state {
-        EntryState::Done { .. } => &["success"],
+        EntryState::Done { .. } | EntryState::AlreadyConverted => &["success"],
         EntryState::Failed(_) => &["error"],
         _ => &["dim-label"],
     }
@@ -236,7 +237,7 @@ fn icon_for(entry: &IsoEntry) -> &'static str {
             "view-refresh-symbolic"
         }
         EntryState::Uploading(_) => "go-up-symbolic",
-        EntryState::Done { .. } => "object-select-symbolic",
+        EntryState::Done { .. } | EntryState::AlreadyConverted => "object-select-symbolic",
         EntryState::Failed(_) => "dialog-error-symbolic",
         EntryState::Cancelled => "media-playback-stop-symbolic",
         EntryState::Ready if entry.is_folder() => "folder-symbolic",
