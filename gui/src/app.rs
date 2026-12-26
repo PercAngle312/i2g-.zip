@@ -537,8 +537,10 @@ impl SimpleComponent for AppModel {
                 match result {
                     Ok(info) => {
                         let title_id = info.title_id;
+                        let already_converted = self.output_dir.as_ref()
+                            .is_some_and(|dir| is_complete_god_package(&info, dir));
                         entry.info = Some(*info);
-                        entry.state = if self.output_dir.as_ref().is_some_and(|dir| is_complete_god_package(&info, dir)) {
+                        entry.state = if already_converted {
                             EntryState::AlreadyConverted
                         } else {
                             EntryState::Ready
