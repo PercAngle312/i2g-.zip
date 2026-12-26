@@ -17,6 +17,8 @@ pub enum EntryState {
     Queued,
     Converting(ConversionProgress),
     Uploading(UploadProgress),
+    /// A complete GOD package already exists in the selected output directory.
+    AlreadyConverted,
     /// Converted, and optionally uploaded to the console.
     Done {
         uploaded: bool,
@@ -93,7 +95,7 @@ impl IsoEntry {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.state,
-            EntryState::Done { .. } | EntryState::Cancelled | EntryState::Failed(_)
+            EntryState::Done { .. } | EntryState::AlreadyConverted | EntryState::Cancelled | EntryState::Failed(_)
         )
     }
 }
