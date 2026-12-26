@@ -34,6 +34,7 @@ pub enum IconKind {
 #[derive(Debug)]
 pub enum FileOutcome {
     Done { uploaded: bool },
+    AlreadyConverted,
     Cancelled,
     Failed(String),
 }
@@ -139,6 +140,13 @@ pub fn convert_all(
                 },
             };
 
+            // ZIP entries cannot be matched until their metadata is read.
+            // If a complete package is already present, skip conversion entirely.
+            if is_complete_god_package(&info, &dest_dir) {
+                sender.input(AppMsg::FileDone(job.path, FileOutcome::AlreadyConverted));
+                continue;
+            }
+
             let icon = job.icon.clone().or_else(|| {
                 iso2god_next::game_icon(&source).ok().flatten()
             });
@@ -206,6 +214,18 @@ pub fn convert_all(
 
         sender.input(AppMsg::AllDone);
     });
+}
+
+
+/// A package is complete only when its GOD data directory exists and contains
+/// at least one regular data file. An empty/incomplete folder remains retryable.
+fn is_complete_god_package(info: &IsoInfo, dest_dir: &Path) -> bool {
+    let data_dir = info.package_dir_path(dest_dir).join("00007000");
+    fs::read_dir(data_dir)
+        .ok()
+        .is_some_and(|mut entries| entries.any(|entry| {
+            entry.ok().is_some_and(|entry| entry.file_type().ok().is_some_and(|kind| kind.is_file()))
+        }))
 }
 
 /// Extract one ZIP safely, rejecting path traversal and symbolic links.
