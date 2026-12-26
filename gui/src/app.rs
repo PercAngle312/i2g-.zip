@@ -538,7 +538,11 @@ impl SimpleComponent for AppModel {
                     Ok(info) => {
                         let title_id = info.title_id;
                         entry.info = Some(*info);
-                        entry.state = EntryState::Ready;
+                        entry.state = if self.output_dir.as_ref().is_some_and(|dir| is_complete_god_package(&info, dir)) {
+                            EntryState::AlreadyConverted
+                        } else {
+                            EntryState::Ready
+                        };
 
                         entry.icons_loading += 1;
                         task::find_icon(sender.clone(), path, title_id, self.ftp.fetch_icons);
@@ -632,7 +636,16 @@ impl SimpleComponent for AppModel {
             }
 
             AppMsg::OutputChosen(path) => {
-                self.output_dir = Some(path);
+                self.output_dir = Some(path.clone());
+                for entry in &mut self.entries {
+                    if let Some(info) = entry.info.as_ref() {
+                        if is_complete_god_package(info, &path) {
+                            entry.state = EntryState::AlreadyConverted;
+                        } else if matches!(entry.state, EntryState::AlreadyConverted) {
+                            entry.state = EntryState::Ready;
+                        }
+                    }
+                }
             }
 
             AppMsg::Convert => {
@@ -668,7 +681,10 @@ impl SimpleComponent for AppModel {
                     .entries
                     .iter()
                     .filter_map(|entry| {
-                        (entry.archive || entry.info.is_some()).then(|| Job {
+                        (entry.archive || entry.info.is_some())
+                            .then(|| !matches!(entry.state, EntryState::AlreadyConverted))
+                            .filter(|include| *include)
+                            .map(|_| Job {
                             path: entry.path.clone(),
                             info: entry.info.clone(),
                             archive: entry.archive,
@@ -759,6 +775,7 @@ impl SimpleComponent for AppModel {
                             self.uploaded += 1;
                         }
                     }
+                    FileOutcome::AlreadyConverted => entry.state = EntryState::AlreadyConverted,
                     FileOutcome::Cancelled => entry.state = EntryState::Cancelled,
                     FileOutcome::Failed(message) => {
                         entry.state = EntryState::Failed(message);
@@ -857,11 +874,22 @@ impl SimpleComponent for AppModel {
     }
 }
 
+
+/// Check for a completed Games on Demand package in the selected output folder.
+fn is_complete_god_package(info: &IsoInfo, dest_dir: &Path) -> bool {
+    let data_dir = info.package_dir_path(dest_dir).join("00007000");
+    std::fs::read_dir(data_dir)
+        .ok()
+        .is_some_and(|mut entries| entries.any(|entry| {
+            entry.ok().is_some_and(|entry| entry.file_type().ok().is_some_and(|kind| kind.is_file()))
+        }))
+}
+
 impl AppModel {
     fn convertible_count(&self) -> usize {
         self.entries
             .iter()
-            .filter(|entry| entry.info.is_some() || entry.archive)
+            .filter(|entry| (entry.info.is_some() || entry.archive) && !matches!(entry.state, EntryState::AlreadyConverted))
             .count()
     }
 
@@ -873,7 +901,7 @@ impl AppModel {
                 .iter()
                 .any(|entry| matches!(entry.state, EntryState::Inspecting))
             && self.entries.iter().all(|entry| entry.icons_loading == 0)
-            && self.entries.iter().any(|entry| entry.info.is_some() || entry.archive)
+            && self.entries.iter().any(|entry| (entry.info.is_some() || entry.archive) && !matches!(entry.state, EntryState::AlreadyConverted))
     }
 
     fn reset_run_summary(&mut self) {
@@ -952,7 +980,7 @@ impl AppModel {
                 continue;
             }
             accumulated += match &entry.state {
-                EntryState::Done { .. } | EntryState::Cancelled | EntryState::Failed(_) => 1.0,
+                EntryState::Done { .. } | EntryState::AlreadyConverted | EntryState::Cancelled | EntryState::Failed(_) => 1.0,
                 EntryState::Converting(progress) => progress.overall_fraction() * conversion_weight,
                 EntryState::Uploading(progress) => {
                     conversion_weight + progress.fraction() * (1.0 - conversion_weight)
