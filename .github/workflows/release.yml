@@ -176,6 +176,9 @@ jobs:
       - name: Build
         run: cargo build --release -p iso2god-next-gui
 
+      - name: Test archive extraction without ZIP central directory
+        run: cargo test --release -p iso2god-next-gui archive_extraction_tests
+
       # A flat folder: GLib finds share/ and lib/ next to the executable.
       - name: Bundle
         run: |

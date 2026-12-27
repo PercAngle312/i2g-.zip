@@ -255,65 +255,155 @@ fn installed_7zip() -> Option<PathBuf> {
     None
 }
 
-/// Extract one ZIP safely, rejecting path traversal and links before invoking
-/// any extractor. Only central-directory metadata is read during preflight.
-fn extract_game_archive(archive_path: &Path, cancel: &CancelToken) -> anyhow::Result<tempfile::TempDir> {
+type ArchiveEntry = (PathBuf, bool, u64);
+
+/// 7-Zip's technical listing may use either slash style. Normalize them before
+/// validating names; no archive may write outside its private TEMP directory.
+fn validate_archive_entries(entries: Vec<ArchiveEntry>) -> anyhow::Result<Vec<ArchiveEntry>> {
     use anyhow::{bail, Context};
-    use std::io::{Read, Write};
-    use zip::ZipArchive;
-
     const MAX_UNPACKED: u64 = 200 * 1024 * 1024 * 1024;
-    let temp = tempfile::Builder::new()
-        .prefix("iso2god-next-")
-        .tempdir()
-        .context("could not create a temporary extraction directory")?;
-    let file = fs::File::open(archive_path)
-        .with_context(|| format!("could not open ZIP {}", archive_path.display()))?;
-    let mut zip = ZipArchive::new(file).context("not a valid ZIP archive")?;
     let mut total = 0u64;
-    let mut files = Vec::new();
     let mut seen = std::collections::HashSet::new();
-
-    for index in 0..zip.len() {
-        if cancel.is_cancelled() { bail!(iso2god_next::Cancelled); }
-        // Raw access does not choose a decompressor, allowing 7-Zip to handle
-        // compression methods that the built-in Rust reader cannot decode.
-        let entry = zip.by_index_raw(index).context("could not read ZIP directory entry")?;
-        let name = entry.name();
-        let relative = Path::new(name);
-        if relative.as_os_str().is_empty()
-            || relative.is_absolute()
-            || name.contains('\\')
-            || name.contains(':')
-            || name.contains('\0')
-            || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_)))
-        {
-            bail!("ZIP contains an unsafe path: {name}");
+    if entries.is_empty() { bail!("archive contains no files"); }
+    for (relative, _, size) in &entries {
+        let name = relative.to_string_lossy();
+        if name.is_empty() || relative.is_absolute() || name.contains(':')
+            || name.contains('\0') || name.contains('\\')
+            || name.split('/').any(|part| part == "." || part == "..")
+            || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+            bail!("archive contains an unsafe path: {name}");
         }
         if relative.components().any(|part| {
             let value = part.as_os_str().to_string_lossy();
             let stem = value.split('.').next().unwrap_or("").to_ascii_uppercase();
             value.ends_with(' ') || value.ends_with('.') ||
+                value.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) ||
                 matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9")
         }) {
-            bail!("ZIP contains an unsafe Windows path: {name}");
+            bail!("archive contains an unsafe Windows path: {name}");
         }
-        if entry.unix_mode().is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o100000 | 0o040000)) {
-            bail!("ZIP contains a symbolic link or special file: {name}");
+        if !seen.insert(name.trim_end_matches('/').to_lowercase()) {
+            bail!("archive contains duplicate paths: {name}");
         }
-        if !seen.insert(relative.to_string_lossy().trim_end_matches('/').to_lowercase()) {
-            bail!("ZIP contains duplicate paths: {name}");
-        }
-        total = total.checked_add(entry.size()).context("ZIP size overflow")?;
-        if total > MAX_UNPACKED {
-            bail!("ZIP expands beyond the 200 GiB safety limit");
-        }
-        files.push((relative.to_owned(), entry.is_dir(), entry.size()));
+        total = total.checked_add(*size).context("archive size overflow")?;
+        if total > MAX_UNPACKED { bail!("archive expands beyond the 200 GiB safety limit"); }
     }
-    if let Some(exe) = installed_7zip() {
-        drop(zip);
+    Ok(entries)
+}
+
+/// Parse 7-Zip's bare technical listing, not the Rust ZIP central directory.
+/// This also handles archives whose actual format differs from their extension.
+fn parse_7zip_listing(listing: &str) -> anyhow::Result<Vec<ArchiveEntry>> {
+    use anyhow::{bail, Context};
+    let mut entries = Vec::new();
+    let mut fields = std::collections::HashMap::<&str, &str>::new();
+    let mut finish = |fields: &mut std::collections::HashMap<&str, &str>| -> anyhow::Result<()> {
+        if fields.is_empty() { return Ok(()); }
+        let path = fields.get("Path").context("7-Zip listing entry has no path")?;
+        let attrs = fields.get("Attributes").copied().unwrap_or("");
+        let directory = fields.get("Folder") == Some(&"+")
+            || attrs.starts_with('D')
+            || attrs.split_whitespace().any(|attr| attr.len() == 10 && attr.starts_with('d'))
+            || path.ends_with('/') || path.ends_with('\\');
+        let special_mode = attrs.split_whitespace().any(|attr| {
+            attr.len() == 10 && matches!(attr.chars().next(), Some('l' | 'p' | 's' | 'b' | 'c'))
+        });
+        if special_mode || ["Symbolic Link", "Hard Link", "Alternate Stream"].iter()
+            .any(|key| fields.get(key).is_some_and(|value| !value.is_empty() && *value != "-")) {
+            bail!("archive contains a link or special file: {path}");
+        }
+        if fields.get("Encrypted") == Some(&"+") { bail!("archive is password protected"); }
+        let size = match fields.get("Size").copied().filter(|v| !v.is_empty()) {
+            Some(value) => value.parse::<u64>().context("invalid 7-Zip entry size")?,
+            None if directory => 0,
+            None => bail!("7-Zip listing entry has no size: {path}"),
+        };
+        entries.push((PathBuf::from(path.replace('\\', "/")), directory, size));
+        fields.clear();
+        Ok(())
+    };
+    for line in listing.trim_start_matches('\u{feff}').lines() {
+        if line.trim().is_empty() {
+            finish(&mut fields)?;
+        } else {
+            let (key, value) = line.split_once(" = ").context("unexpected 7-Zip listing format")?;
+            // A duplicate key in a record can indicate a malformed/ambiguous name.
+            if fields.insert(key, value).is_some() { bail!("ambiguous 7-Zip listing"); }
+        }
+    }
+    finish(&mut fields)?;
+    validate_archive_entries(entries)
+}
+
+fn list_with_7zip(exe: &Path, archive: &Path, cancel: &CancelToken) -> anyhow::Result<Vec<ArchiveEntry>> {
+    use anyhow::{bail, Context};
+    use std::io::{Read, Seek, SeekFrom};
+    use std::process::{Command, Stdio};
+    let mut listing = tempfile::tempfile().context("could not create 7-Zip listing file")?;
+    let mut errors = tempfile::tempfile().context("could not create 7-Zip error log")?;
+    let mut command = Command::new(exe);
+    command.args(["l", "-slt", "-ba", "-sccUTF-8", "-spd", "--"]).arg(archive)
+        .stdin(Stdio::null()).stdout(Stdio::from(listing.try_clone()?))
+        .stderr(Stdio::from(errors.try_clone()?));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command.spawn().context("could not launch installed 7-Zip for archive inspection")?;
+    let status = loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(iso2god_next::Cancelled);
+        }
+        if let Some(status) = child.try_wait()? { break status; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    if !status.success() {
+        errors.seek(SeekFrom::Start(0))?;
+        let mut message = Vec::new();
+        errors.take(16 * 1024).read_to_end(&mut message)?;
+        bail!("7-Zip could not open the archive ({status}): {}", String::from_utf8_lossy(&message).trim());
+    }
+    if listing.metadata()?.len() > 128 * 1024 * 1024 { bail!("7-Zip listing is too large"); }
+    listing.seek(SeekFrom::Start(0))?;
+    let mut output = String::new();
+    listing.read_to_string(&mut output).context("7-Zip listing is not valid UTF-8")?;
+    parse_7zip_listing(&output)
+}
+
+/// Extract only once. If 7-Zip is available, it handles *both* listing and
+/// extraction, including archives the Rust ZIP parser cannot open.
+fn extract_game_archive(archive_path: &Path, cancel: &CancelToken) -> anyhow::Result<tempfile::TempDir> {
+    use anyhow::{bail, Context};
+    use std::io::{Read, Write};
+    use zip::ZipArchive;
+
+    let temp = tempfile::Builder::new()
+        .prefix("iso2god-next-")
+        .tempdir()
+        .context("could not create a temporary extraction directory")?;
+
+    let files = if let Some(exe) = installed_7zip() {
+        let files = list_with_7zip(&exe, archive_path, cancel)?;
         extract_with_7zip(&exe, archive_path, temp.path(), cancel)?;
+        files
     } else {
+        let file = fs::File::open(archive_path)
+            .with_context(|| format!("could not open ZIP {}", archive_path.display()))?;
+        let mut zip = ZipArchive::new(file)
+            .context("7-Zip was not found and the built-in ZIP reader could not open this archive; install 7-Zip")?;
+        let mut entries = Vec::new();
+        for index in 0..zip.len() {
+            if cancel.is_cancelled() { bail!(iso2god_next::Cancelled); }
+            let entry = zip.by_index_raw(index).context("could not read ZIP directory entry")?;
+            if entry.unix_mode().is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o100000 | 0o040000)) {
+                bail!("ZIP contains a symbolic link or special file: {}", entry.name());
+            }
+            entries.push((PathBuf::from(entry.name().replace('\\', "/")), entry.is_dir(), entry.size()));
+        }
+        let files = validate_archive_entries(entries)?;
         let mut buffer = vec![0u8; 1024 * 1024];
         for (index, (relative, directory, size)) in files.iter().enumerate() {
             if cancel.is_cancelled() { bail!(iso2god_next::Cancelled); }
@@ -341,18 +431,46 @@ fn extract_game_archive(archive_path: &Path, cancel: &CancelToken) -> anyhow::Re
                 target.write_all(&buffer[..count]).context("writing extracted file (check free TEMP space)")?;
             }
         }
-    }
-    // 7-Zip checks CRC during extraction. Confirm all expected files and sizes
-    // without inflating the archive a second time.
+        files
+    };
     for (relative, directory, size) in &files {
         let path = temp.path().join(relative);
         let actual = fs::symlink_metadata(&path)
-            .with_context(|| format!("ZIP extraction did not produce {}", relative.display()))?;
+            .with_context(|| format!("archive extraction did not produce {}", relative.display()))?;
         if (*directory && !actual.is_dir()) || (!*directory && (!actual.is_file() || actual.len() != *size)) {
-            bail!("extracted entry does not match ZIP directory: {}", relative.display());
+            bail!("extracted entry does not match archive listing: {}", relative.display());
         }
     }
     Ok(temp)
+}
+
+#[cfg(test)]
+mod archive_extraction_tests {
+    use super::*;
+
+    #[test]
+    fn technical_listing_accepts_regular_files_and_rejects_traversal() {
+        let result = parse_7zip_listing("Path = game.iso\nSize = 123\nAttributes = A\n\n").unwrap();
+        assert_eq!(result, vec![(PathBuf::from("game.iso"), false, 123)]);
+        assert!(parse_7zip_listing("Path = ../game.iso\nSize = 123\n\n").is_err());
+        assert!(parse_7zip_listing("Path = link.iso\nSize = 123\nAttributes = A lrwxrwxrwx\n\n").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn archive_without_zip_central_directory_uses_7zip() {
+        let exe = installed_7zip().expect("Windows CI needs installed 7-Zip");
+        let source = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("game.iso"), b"test iso data").unwrap();
+        let archive = source.path().join("test.zip");
+        let result = std::process::Command::new(exe)
+            .current_dir(source.path())
+            .args(["a", "-t7z", "-y", "test.zip", "game.iso"])
+            .output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let extracted = extract_game_archive(&archive, &CancelToken::new()).unwrap();
+        assert_eq!(fs::read(extracted.path().join("game.iso")).unwrap(), b"test iso data");
+    }
 }
 
 fn extract_with_7zip(exe: &Path, archive: &Path, output: &Path, cancel: &CancelToken) -> anyhow::Result<()> {
