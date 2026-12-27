@@ -234,13 +234,23 @@ jobs:
           zip -qr "out/$dist.zip" "$dist"
           ls -l out
 
-      - name: Release
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: iso2god-next-${{ env.VERSION }}-windows-x86_64
+          path: out/*.zip
+          if-no-files-found: error
+
+      - name: Release Windows build
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ github.ref_name }}
-          draft: ${{ github.ref_type != 'tag' || !startsWith(github.ref_name, 'v') }}
-          files: out/*
-          fail_on_unmatched_files: false
+          name: ${{ github.ref_type == 'tag' && github.ref_name || format('Windows ZIP support ({0})', env.VERSION) }}
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('windows-{0}', github.sha) }}
+          target_commitish: ${{ github.sha }}
+          draft: ${{ github.ref_type != 'tag' && github.ref_name != 'master' }}
+          prerelease: ${{ github.ref_type != 'tag' }}
+          files: out/*.zip
+          fail_on_unmatched_files: true
 
   macos:
     name: macOS (${{matrix.arch}})

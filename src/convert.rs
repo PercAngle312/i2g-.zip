@@ -162,6 +162,66 @@ impl IsoInfo {
     pub fn con_header_file_path(&self, dest_dir: &Path) -> PathBuf {
         self.layout(dest_dir).con_header_file_path()
     }
+
+    /// Check the on-disk package identity, header checksum and every data part.
+    /// This is a structural check, not a full rehash of the multi-GB payload.
+    pub fn is_complete_god_package(&self, dest_dir: &Path) -> bool {
+        self.check_god_package(dest_dir).is_ok()
+    }
+
+    pub fn check_god_package(&self, dest_dir: &Path) -> Result<(), Error> {
+        use std::io::Read;
+        use sha1::{Digest, Sha1};
+
+        let mut header = vec![0u8; 0xb000];
+        File::open(self.con_header_file_path(dest_dir))
+            .context("GOD header is missing")?
+            .read_exact(&mut header)
+            .context("GOD header is truncated")?;
+        let be32 = |n: usize| u32::from_be_bytes(header[n..n + 4].try_into().unwrap());
+        if &header[..4] != b"LIVE"
+            || be32(0x344) != self.content_type as u32
+            || be32(0x360) != self.title_id
+            || be32(0x354) != self.execution_info.media_id
+            || header[0x366] != self.execution_info.disc_number
+        {
+            bail!("GOD header does not match the game");
+        }
+        if Sha1::digest(&header[0x344..0xb000])[..] != header[0x32c..0x340] {
+            bail!("GOD header checksum does not match");
+        }
+        let parts = u32::from_le_bytes(header[0x3a0..0x3a4].try_into().unwrap()) as u64;
+        if parts == 0 || parts > 10000 {
+            bail!("invalid GOD data part count");
+        }
+        let layout = self.layout(dest_dir);
+        let full_part_size = (god::BLOCKS_PER_PART + god::SUBPARTS_PER_PART as u64 + 1) * god::BLOCK_SIZE;
+        let mut total = 0u64;
+        for index in 0..parts {
+            let path = layout.part_file_path(index);
+            let metadata = fs::symlink_metadata(&path)
+                .with_context(|| format!("missing GOD data part {}", path.display()))?;
+            let size = metadata.len();
+            if !metadata.is_file() || size <= 2 * god::BLOCK_SIZE || size > full_part_size
+                || (index + 1 < parts && size != full_part_size)
+            {
+                bail!("invalid size for GOD data part {}", path.display());
+            }
+            total = total.checked_add(size).context("GOD data size overflow")?;
+            if index == 0 {
+                let mut mht = vec![0u8; god::BLOCK_SIZE as usize];
+                File::open(&path)?.read_exact(&mut mht)?;
+                if Sha1::digest(&mht)[..] != header[0x37d..0x391] {
+                    bail!("GOD first master hash table does not match the header");
+                }
+            }
+        }
+        if total / 0x100 != be32(0x3a4) as u64 {
+            bail!("GOD data size does not match the header");
+        }
+        Ok(())
+    }
+
 }
 
 /// Stage of the conversion pipeline.
@@ -457,6 +517,13 @@ where
     let data_dir = file_layout.data_dir_path();
     let part_count = info.part_count;
 
+    // A failed retry must never leave an old completion header paired with
+    // partly rewritten data files.
+    match fs::remove_file(file_layout.con_header_file_path()) {
+        Ok(()) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error).context("error removing stale GOD header"),
+    }
     ensure_empty_dir(&data_dir).context("error clearing the data directory")?;
 
     let total_bytes = info.block_count * god::BLOCK_SIZE;

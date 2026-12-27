@@ -93,13 +93,16 @@ pub fn convert_all(
             // A ZIP is expanded into a fresh temporary directory for this job
             // only. The directory is dropped before the next queued game starts.
             let temp = if job.archive {
-                match extract_game_archive(&job.path) {
+                match extract_game_archive(&job.path, &cancel) {
                     Ok(temp) => Some(temp),
                     Err(error) => {
-                        sender.input(AppMsg::FileDone(
-                            job.path,
-                            FileOutcome::Failed(format!("{error:#}")),
-                        ));
+                        let outcome = if cancel.is_cancelled() {
+                            FileOutcome::Cancelled
+                        } else {
+                            FileOutcome::Failed(format!("ZIP extraction failed: {error:#}"))
+                        };
+                        sender.input(AppMsg::FileDone(job.path, outcome));
+                        if cancel.is_cancelled() { break; }
                         continue;
                     }
                 }
@@ -126,7 +129,7 @@ pub fn convert_all(
                 break;
             }
 
-            let info = match job.info.clone() {
+            let info = match if job.archive { None } else { job.info.clone() } {
                 Some(info) => info,
                 None => match iso2god_next::inspect(&source) {
                     Ok(info) => info,
@@ -140,9 +143,13 @@ pub fn convert_all(
                 },
             };
 
+            if job.archive {
+                sender.input(AppMsg::ArchiveInspected(job.path.clone(), Box::new(info.clone())));
+            }
+
             // ZIP entries cannot be matched until their metadata is read.
             // If a complete package is already present, skip conversion entirely.
-            if is_complete_god_package(&info, &dest_dir) {
+            if info.is_complete_god_package(&dest_dir) {
                 sender.input(AppMsg::FileDone(job.path, FileOutcome::AlreadyConverted));
                 continue;
             }
@@ -172,8 +179,16 @@ pub fn convert_all(
 
             // Release extracted files as soon as conversion finishes; an FTP
             // upload reads the completed GOD package, not the extracted source.
-            drop(temp);
+            if let Some(temp) = temp {
+                if let Err(error) = temp.close() {
+                    sender.input(AppMsg::FileDone(job.path, FileOutcome::Failed(format!(
+                        "Could not clean the temporary extraction directory: {error}. Queue stopped; source ZIP retained."
+                    ))));
+                    break;
+                }
+            }
 
+            let result = result.and_then(|()| info.check_god_package(&dest_dir));
             let mut outcome = match result {
                 Ok(()) => {
                     let upload_job = Job {
@@ -196,7 +211,7 @@ pub fn convert_all(
 
             // The original archive is removed only after conversion AND any
             // configured upload have succeeded. Failed/cancelled jobs preserve it.
-            if matches!(&outcome, FileOutcome::Done { .. }) && job.archive {
+            if matches!(&outcome, FileOutcome::Done { .. }) && job.archive && !cancel.is_cancelled() {
                 if let Err(error) = fs::remove_file(&job.path) {
                     outcome = FileOutcome::Failed(format!(
                         "Converted, but could not delete the source ZIP: {error}"
@@ -217,21 +232,34 @@ pub fn convert_all(
 }
 
 
-/// A package is complete only when its GOD data directory exists and contains
-/// at least one regular data file. An empty/incomplete folder remains retryable.
-fn is_complete_god_package(info: &IsoInfo, dest_dir: &Path) -> bool {
-    let data_dir = info.package_dir_path(dest_dir).join("00007000");
-    fs::read_dir(data_dir)
-        .ok()
-        .is_some_and(|mut entries| entries.any(|entry| {
-            entry.ok().is_some_and(|entry| entry.file_type().ok().is_some_and(|kind| kind.is_file()))
-        }))
+/// Prefer the same 7-Zip engine that can test these archives successfully.
+/// Resolve an installed executable without launching a shell or trusting the
+/// current working directory. Other platforms retain the built-in ZIP reader.
+fn installed_7zip() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let dirs = ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"];
+        for dir in dirs {
+            if let Some(base) = std::env::var_os(dir) {
+                let exe = PathBuf::from(base).join("7-Zip").join("7z.exe");
+                if exe.is_absolute() && exe.is_file() { return Some(exe); }
+            }
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                let exe = dir.join("7z.exe");
+                if exe.is_absolute() && exe.is_file() { return Some(exe); }
+            }
+        }
+    }
+    None
 }
 
-/// Extract one ZIP safely, rejecting path traversal and symbolic links.
-fn extract_game_archive(archive_path: &Path) -> anyhow::Result<tempfile::TempDir> {
+/// Extract one ZIP safely, rejecting path traversal and links before invoking
+/// any extractor. Only central-directory metadata is read during preflight.
+fn extract_game_archive(archive_path: &Path, cancel: &CancelToken) -> anyhow::Result<tempfile::TempDir> {
     use anyhow::{bail, Context};
-    use std::io;
+    use std::io::{Read, Write};
     use zip::ZipArchive;
 
     const MAX_UNPACKED: u64 = 200 * 1024 * 1024 * 1024;
@@ -243,38 +271,126 @@ fn extract_game_archive(archive_path: &Path) -> anyhow::Result<tempfile::TempDir
         .with_context(|| format!("could not open ZIP {}", archive_path.display()))?;
     let mut zip = ZipArchive::new(file).context("not a valid ZIP archive")?;
     let mut total = 0u64;
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
 
     for index in 0..zip.len() {
-        let mut entry = zip.by_index(index).context("could not read ZIP entry")?;
-        let raw_name = entry.name();
-        let relative = Path::new(raw_name);
+        if cancel.is_cancelled() { bail!(iso2god_next::Cancelled); }
+        // Raw access does not choose a decompressor, allowing 7-Zip to handle
+        // compression methods that the built-in Rust reader cannot decode.
+        let entry = zip.by_index_raw(index).context("could not read ZIP directory entry")?;
+        let name = entry.name();
+        let relative = Path::new(name);
         if relative.as_os_str().is_empty()
             || relative.is_absolute()
+            || name.contains('\\')
+            || name.contains(':')
+            || name.contains('\0')
             || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_)))
         {
-            bail!("ZIP contains an unsafe path; extraction was stopped");
+            bail!("ZIP contains an unsafe path: {name}");
         }
-        let relative = relative.to_owned();
-        if entry.unix_mode().is_some_and(|mode| mode & 0o170000 == 0o120000) {
-            bail!("ZIP contains a symbolic link; extraction was stopped");
+        if relative.components().any(|part| {
+            let value = part.as_os_str().to_string_lossy();
+            let stem = value.split('.').next().unwrap_or("").to_ascii_uppercase();
+            value.ends_with(' ') || value.ends_with('.') ||
+                matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9")
+        }) {
+            bail!("ZIP contains an unsafe Windows path: {name}");
+        }
+        if entry.unix_mode().is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o100000 | 0o040000)) {
+            bail!("ZIP contains a symbolic link or special file: {name}");
+        }
+        if !seen.insert(relative.to_string_lossy().trim_end_matches('/').to_lowercase()) {
+            bail!("ZIP contains duplicate paths: {name}");
         }
         total = total.checked_add(entry.size()).context("ZIP size overflow")?;
         if total > MAX_UNPACKED {
             bail!("ZIP expands beyond the 200 GiB safety limit");
         }
-
-        let output = temp.path().join(relative);
-        if entry.is_dir() {
-            fs::create_dir_all(&output)?;
-            continue;
+        files.push((relative.to_owned(), entry.is_dir(), entry.size()));
+    }
+    if let Some(exe) = installed_7zip() {
+        drop(zip);
+        extract_with_7zip(&exe, archive_path, temp.path(), cancel)?;
+    } else {
+        let mut buffer = vec![0u8; 1024 * 1024];
+        for (index, (relative, directory, size)) in files.iter().enumerate() {
+            if cancel.is_cancelled() { bail!(iso2god_next::Cancelled); }
+            let mut entry = zip.by_index(index).with_context(|| format!(
+                "could not decode ZIP entry {}; install 7-Zip for additional compression methods",
+                relative.display()
+            ))?;
+            let output = temp.path().join(relative);
+            if *directory {
+                fs::create_dir_all(&output)?;
+                continue;
+            }
+            if let Some(parent) = output.parent() { fs::create_dir_all(parent)?; }
+            let mut target = fs::File::create(&output)?;
+            let mut copied = 0u64;
+            loop {
+                if cancel.is_cancelled() { bail!(iso2god_next::Cancelled); }
+                let count = entry.read(&mut buffer).with_context(|| format!(
+                    "built-in ZIP decompression failed on {}; install 7-Zip to use its extraction engine",
+                    relative.display()
+                ))?;
+                if count == 0 { break; }
+                copied += count as u64;
+                if copied > *size { bail!("ZIP entry exceeds its declared size"); }
+                target.write_all(&buffer[..count]).context("writing extracted file (check free TEMP space)")?;
+            }
         }
-        if let Some(parent) = output.parent() {
-            fs::create_dir_all(parent)?;
+    }
+    // 7-Zip checks CRC during extraction. Confirm all expected files and sizes
+    // without inflating the archive a second time.
+    for (relative, directory, size) in &files {
+        let path = temp.path().join(relative);
+        let actual = fs::symlink_metadata(&path)
+            .with_context(|| format!("ZIP extraction did not produce {}", relative.display()))?;
+        if (*directory && !actual.is_dir()) || (!*directory && (!actual.is_file() || actual.len() != *size)) {
+            bail!("extracted entry does not match ZIP directory: {}", relative.display());
         }
-        let mut target = fs::File::create(&output)?;
-        io::copy(&mut entry, &mut target)?;
     }
     Ok(temp)
+}
+
+fn extract_with_7zip(exe: &Path, archive: &Path, output: &Path, cancel: &CancelToken) -> anyhow::Result<()> {
+    use anyhow::{bail, Context};
+    use std::io::{Read, Seek, SeekFrom};
+    use std::process::{Command, Stdio};
+
+    let mut log = tempfile::tempfile().context("cannot create 7-Zip error log")?;
+    let mut output_arg = std::ffi::OsString::from("-o");
+    output_arg.push(output);
+    let mut command = Command::new(exe);
+    command.args(["x", "-y", "-bso0", "-bsp0", "-bse2", "-spd"])
+        .arg(output_arg)
+        .arg("--").arg(archive)
+        .stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(Stdio::from(log.try_clone()?));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn().context("could not launch installed 7-Zip")?;
+    let status = loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(iso2god_next::Cancelled);
+        }
+        if let Some(status) = child.try_wait()? { break status; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    if !status.success() {
+        log.seek(SeekFrom::Start(0))?;
+        let mut error = Vec::new();
+        log.take(16 * 1024).read_to_end(&mut error)?;
+        bail!("7-Zip extraction returned {status}: {}", String::from_utf8_lossy(&error).trim());
+    }
+    Ok(())
 }
 
 /// Find exactly one game image or extracted XEX game folder, allowing a
@@ -298,7 +414,7 @@ fn locate_game_source(root: &Path) -> anyhow::Result<PathBuf> {
                 if path.extension().is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("iso")) {
                     isos.push(path.clone());
                 }
-                if item.file_name().to_string_lossy().eq_ignore_ascii_case("default.xex") {
+                if item.file_name().to_string_lossy().eq_ignore_ascii_case("default.xex") || item.file_name().to_string_lossy().eq_ignore_ascii_case("default.xbe") {
                     has_default_xex = true;
                 }
             }
@@ -309,7 +425,7 @@ fn locate_game_source(root: &Path) -> anyhow::Result<PathBuf> {
     }
     let count = isos.len() + xex_dirs.len();
     if count == 0 {
-        bail!("ZIP contains no Xbox ISO or folder with default.xex");
+        bail!("ZIP contains no Xbox ISO or folder with default.xex/default.xbe");
     }
     if count != 1 {
         bail!("ZIP contains more than one possible game; add one game per ZIP");

@@ -30,6 +30,7 @@ pub(crate) enum AppMsg {
     AddFolderRequested,
     FilesChosen(Vec<PathBuf>),
     Inspected(PathBuf, Result<Box<IsoInfo>, String>),
+    ArchiveInspected(PathBuf, Box<IsoInfo>),
     /// Ask for a picture to use as the icon of the game at this index.
     ChooseIcon(usize),
     /// A picture was chosen for the game with this path.
@@ -529,6 +530,12 @@ impl SimpleComponent for AppModel {
                 }
             }
 
+            AppMsg::ArchiveInspected(path, info) => {
+                if let Some(entry) = self.entries.iter_mut().find(|entry| entry.path == path) {
+                    entry.info = Some(*info);
+                }
+            }
+
             AppMsg::Inspected(path, result) => {
                 let Some(entry) = self.entries.iter_mut().find(|entry| entry.path == path) else {
                     return;
@@ -538,7 +545,7 @@ impl SimpleComponent for AppModel {
                     Ok(info) => {
                         let title_id = info.title_id;
                         let already_converted = self.output_dir.as_ref()
-                            .is_some_and(|dir| is_complete_god_package(&info, dir));
+                            .is_some_and(|dir| info.is_complete_god_package(dir));
                         entry.info = Some(*info);
                         entry.state = if already_converted {
                             EntryState::AlreadyConverted
@@ -641,7 +648,7 @@ impl SimpleComponent for AppModel {
                 self.output_dir = Some(path.clone());
                 for entry in &mut self.entries {
                     if let Some(info) = entry.info.as_ref() {
-                        if is_complete_god_package(info, &path) {
+                        if info.is_complete_god_package(&path) {
                             entry.state = EntryState::AlreadyConverted;
                         } else if matches!(entry.state, EntryState::AlreadyConverted | EntryState::Done { .. }) {
                             entry.state = EntryState::Ready;
@@ -684,7 +691,7 @@ impl SimpleComponent for AppModel {
                     .iter()
                     .filter_map(|entry| {
                         (entry.archive || entry.info.is_some())
-                            .then(|| !matches!(entry.state, EntryState::AlreadyConverted))
+                            .then(|| !matches!(entry.state, EntryState::AlreadyConverted) && (!entry.archive || entry.path.is_file()))
                             .filter(|include| *include)
                             .map(|_| Job {
                             path: entry.path.clone(),
@@ -716,7 +723,7 @@ impl SimpleComponent for AppModel {
                 self.cancel = CancelToken::new();
 
                 for entry in &mut self.entries {
-                    if entry.info.is_some() || entry.archive {
+                    if self.active_job.contains(&entry.path) {
                         entry.state = EntryState::Queued;
                     }
                 }
@@ -877,21 +884,11 @@ impl SimpleComponent for AppModel {
 }
 
 
-/// Check for a completed Games on Demand package in the selected output folder.
-fn is_complete_god_package(info: &IsoInfo, dest_dir: &Path) -> bool {
-    let data_dir = info.package_dir_path(dest_dir).join("00007000");
-    std::fs::read_dir(data_dir)
-        .ok()
-        .is_some_and(|mut entries| entries.any(|entry| {
-            entry.ok().is_some_and(|entry| entry.file_type().ok().is_some_and(|kind| kind.is_file()))
-        }))
-}
-
 impl AppModel {
     fn convertible_count(&self) -> usize {
         self.entries
             .iter()
-            .filter(|entry| (entry.info.is_some() || entry.archive) && !matches!(entry.state, EntryState::AlreadyConverted))
+            .filter(|entry| (entry.info.is_some() || entry.archive) && !matches!(entry.state, EntryState::AlreadyConverted) && (!entry.archive || entry.path.is_file()))
             .count()
     }
 
@@ -903,7 +900,7 @@ impl AppModel {
                 .iter()
                 .any(|entry| matches!(entry.state, EntryState::Inspecting))
             && self.entries.iter().all(|entry| entry.icons_loading == 0)
-            && self.entries.iter().any(|entry| (entry.info.is_some() || entry.archive) && !matches!(entry.state, EntryState::AlreadyConverted))
+            && self.entries.iter().any(|entry| (entry.info.is_some() || entry.archive) && !matches!(entry.state, EntryState::AlreadyConverted) && (!entry.archive || entry.path.is_file()))
     }
 
     fn reset_run_summary(&mut self) {
