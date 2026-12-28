@@ -517,14 +517,17 @@ where
     let data_dir = file_layout.data_dir_path();
     let part_count = info.part_count;
 
-    // A failed retry must never leave an old completion header paired with
-    // partly rewritten data files.
-    match fs::remove_file(file_layout.con_header_file_path()) {
-        Ok(()) => {},
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-        Err(error) => return Err(error).context("error removing stale GOD header"),
-    }
-    ensure_empty_dir(&data_dir).context("error clearing the data directory")?;
+    // Validate the exact data directory before touching a header or any
+    // existing files. A mounted FATX volume may refuse to remove/recreate a
+    // nonempty directory even when its individual part files are removable.
+    let existing_parts = prepare_god_data_dir(&data_dir)
+        .with_context(|| format!("cannot prepare GOD data directory {}", data_dir.display()))?;
+    // Invalidate the old completion marker before changing its data parts.
+    // Existing complete packages are skipped by the GUI before conversion.
+    remove_file_retry(&file_layout.con_header_file_path())
+        .context("error removing stale GOD header")?;
+    clear_god_data_parts(&data_dir, existing_parts)
+        .with_context(|| format!("cannot clear existing GOD data parts in {}", data_dir.display()))?;
 
     let total_bytes = info.block_count * god::BLOCK_SIZE;
     let done_bytes = AtomicU64::new(0);
@@ -683,8 +686,12 @@ where
 fn discard_if_cancelled(cancel: &CancelToken, file_layout: &FileLayout) -> bool {
     let cancelled = cancel.is_cancelled();
     if cancelled {
-        let _ = fs::remove_dir_all(file_layout.data_dir_path());
-        let _ = fs::remove_file(file_layout.con_header_file_path());
+        let data_dir = file_layout.data_dir_path();
+        if let Ok(parts) = list_god_data_parts(&data_dir) {
+            let _ = clear_god_data_parts(&data_dir, parts);
+            let _ = fs::remove_dir(&data_dir);
+        }
+        let _ = remove_file_retry(&file_layout.con_header_file_path());
 
         let package_dir = file_layout.package_dir_path();
         // `remove_dir` refuses to delete anything that still has content.
@@ -696,12 +703,123 @@ fn discard_if_cancelled(cancel: &CancelToken, file_layout: &FileLayout) -> bool 
     cancelled
 }
 
-fn ensure_empty_dir(path: &Path) -> Result<(), Error> {
-    if fs::exists(path)? {
-        fs::remove_dir_all(path)?;
+/// Recognize only files the converter itself creates. Do not recursively
+/// delete unknown files, nested directories, or links found on the output
+/// drive. Refuse an ambiguous directory before deleting anything.
+fn list_god_data_parts(path: &Path) -> Result<Vec<PathBuf>, Error> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("GOD data path is not a regular directory: {}", path.display());
     }
-    fs::create_dir_all(path)?;
-    Ok(())
+    let mut parts = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let bytes = name.as_bytes();
+        let matches_part = bytes.len() >= 8
+            && bytes[..4].eq_ignore_ascii_case(b"Data")
+            && bytes[4..].iter().all(u8::is_ascii_digit);
+        if !matches_part || !entry.file_type()?.is_file() {
+            bail!("unexpected item in GOD data directory; left untouched: {}", entry.path().display());
+        }
+        parts.push(entry.path());
+    }
+    Ok(parts)
+}
+
+fn prepare_god_data_dir(path: &Path) -> Result<Vec<PathBuf>, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => list_god_data_parts(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)?;
+            list_god_data_parts(path)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Windows mounted volumes and antivirus may temporarily hold a deleted
+/// entry open. Retry transient access/sharing errors, but never ignore an
+/// actual failure or claim a half-cleared package is complete.
+fn remove_file_retry(path: &Path) -> Result<(), Error> {
+    for attempt in 0..6 {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if cfg!(windows) && attempt < 5
+                && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145)) => {
+                std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+            }
+            Err(error) => return Err(error).with_context(|| format!("cannot remove {}", path.display())),
+        }
+    }
+    unreachable!()
+}
+
+/// Keep the directory itself in place. FATX mounts can return Windows error
+/// 145 for recursive removal even after deleting the files. Removing only
+/// the converter-owned data files avoids the problematic directory deletion.
+fn clear_god_data_parts(path: &Path, mut parts: Vec<PathBuf>) -> Result<(), Error> {
+    for attempt in 0..6 {
+        for part in parts {
+            remove_file_retry(&part)?;
+        }
+        parts = list_god_data_parts(path)?;
+        if parts.is_empty() { return Ok(()); }
+        if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+        }
+    }
+    bail!("GOD data directory still reports old parts after cleanup; close applications using the output drive and retry")
+}
+
+#[cfg(test)]
+mod data_directory_retry_tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!("iso2god-retry-{}-{nonce}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn retry_clears_parts_without_removing_directory() {
+        let root = TestDir::new();
+        let data = root.0.join("12345678.data");
+        let other = root.0.join("other.data");
+        fs::create_dir(&data).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(data.join("Data0000"), b"stale partial data").unwrap();
+        fs::write(data.join("Data0001"), b"old data").unwrap();
+        fs::write(other.join("Data0000"), b"another package").unwrap();
+        let entries = prepare_god_data_dir(&data).unwrap();
+        assert_eq!(entries.len(), 2);
+        clear_god_data_parts(&data, entries).unwrap();
+        assert!(data.is_dir());
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+        assert_eq!(fs::read(other.join("Data0000")).unwrap(), b"another package");
+        fs::write(data.join("Data0000"), b"new data").unwrap();
+        assert_eq!(fs::read(data.join("Data0000")).unwrap(), b"new data");
+    }
+
+    #[test]
+    fn unknown_items_are_preserved_and_block_cleanup() {
+        let root = TestDir::new();
+        fs::write(root.0.join("Data0000"), b"old part").unwrap();
+        fs::write(root.0.join("keep.txt"), b"not a GOD part").unwrap();
+        assert!(prepare_god_data_dir(&root.0).is_err());
+        assert_eq!(fs::read(root.0.join("keep.txt")).unwrap(), b"not a GOD part");
+        assert_eq!(fs::read(root.0.join("Data0000")).unwrap(), b"old part");
+    }
 }
 
 fn read_part_mht(file_layout: &FileLayout, part_index: u64) -> Result<god::HashList, Error> {

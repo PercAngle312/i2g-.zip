@@ -176,6 +176,9 @@ jobs:
       - name: Build
         run: cargo build --release -p iso2god-next-gui
 
+      - name: Test GOD output directory retry safety
+        run: cargo test --release -p iso2god-next --lib data_directory_retry_tests
+
       - name: Test archive extraction without ZIP central directory
         run: cargo test --release -p iso2god-next-gui archive_extraction_tests
 
